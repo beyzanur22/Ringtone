@@ -24,18 +24,45 @@ const K = {
   lock: (ms) => `stats:lock:${minStr(ms)}`,
 };
 
+/* Saat/gün kovaları diskte asıl kayıt (data/.stats-history/{h,d}/<id>.json = { app: hash }).
+   Redis allkeys-lru ile bu anahtarları silebilir; Redis yalnız okuma önbelleği. */
+const fs = require("fs");
+const path = require("path");
+const HIST_DIR = path.join(__dirname, "data", ".stats-history");
+const histFile = (u, id) => path.join(HIST_DIR, u, id + ".json");
+const slotId = (u, ms) => (u === "h" ? hourStr(ms) : dayStr(ms));
+
+async function readHist(u, id) {
+  try { return JSON.parse(await fs.promises.readFile(histFile(u, id), "utf8")); } catch (_) { return null; }
+}
+async function writeHist(u, id, data) {
+  const f = histFile(u, id);
+  await fs.promises.mkdir(path.dirname(f), { recursive: true });
+  await fs.promises.writeFile(f + ".tmp", JSON.stringify(data));
+  await fs.promises.rename(f + ".tmp", f);
+}
 // Toplam + tepe birikimi (s|alan, m|alan, _n)
-const AGG_LUA = `
-redis.call('HINCRBY', KEYS[1], '_n', 1)
-for i = 2, #ARGV, 2 do
-  local f = ARGV[i]
-  local v = tonumber(ARGV[i + 1])
-  redis.call('HINCRBY', KEYS[1], 's|' .. f, v)
-  local m = tonumber(redis.call('HGET', KEYS[1], 'm|' .. f) or '-1')
-  if v > m then redis.call('HSET', KEYS[1], 'm|' .. f, v) end
-end
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
-return 1`;
+function aggInto(h, fields) {
+  h._n = (Number(h._n) || 0) + 1;
+  for (const [f, v] of Object.entries(fields)) {
+    h["s|" + f] = (Number(h["s|" + f]) || 0) + v;
+    const m = h["m|" + f] == null ? -1 : Number(h["m|" + f]);
+    if (v > m) h["m|" + f] = v;
+  }
+}
+
+// Tamamlanmış kovalar değişmez → bellekte tutulur
+const histCache = new Map();
+async function histCached(u, id) {
+  const k = u + id;
+  if (histCache.has(k)) return histCache.get(k);
+  const data = await readHist(u, id);
+  if (id !== slotId(u, Date.now())) {
+    if (histCache.size > 2000) histCache.clear();
+    histCache.set(k, data);
+  }
+  return data;
+}
 
 const RANGES = {
   live: { unit: "minute", n: 15 },
@@ -50,7 +77,21 @@ module.exports = function (app, deps) {
     PRESENCE_ZKEY, presenceZKeyApp, presenceModeZKey, presenceKey, presenceExtractorZKeyApp,
     visHourKey, visDayKey, visCcKey, visHourStr, visDayStr, VIS_OTHER } = deps;
 
-  redis.defineCommand("statsAgg", { numberOfKeys: 1, lua: AGG_LUA });
+  // Redis'teki kovayı { app: hash } olarak okur (diske geçiş / ilk yükleme)
+  async function fromRedis(u, ms, appKeys) {
+    const p = redis.pipeline();
+    appKeys.forEach(a => p.hgetall(K[u](a, ms)));
+    const out = {};
+    (await p.exec()).forEach(([e, h], i) => {
+      if (e || !h || !Object.keys(h).length) return;
+      const o = {};
+      for (const [f, v] of Object.entries(h)) o[f] = Number(v) || 0;
+      out[appKeys[i]] = o;
+    });
+    return Object.keys(out).length ? out : null;
+  }
+
+  const cur = { h: null, d: null };   // içinde bulunulan saat/gün kovası
 
   async function sample() {
     const nowMs = Date.now();
@@ -95,21 +136,63 @@ module.exports = function (app, deps) {
       });
     }
 
+    const appKeys = Object.keys(rows);
+    for (const u of ["h", "d"]) {
+      const id = slotId(u, nowMs);
+      if (!cur[u] || cur[u].id !== id) {
+        cur[u] = { id, data: (await readHist(u, id)) || (await fromRedis(u, nowMs, appKeys)) || {} };
+      }
+      for (const [a, fields] of Object.entries(rows)) {
+        if (!cur[u].data[a]) cur[u].data[a] = {};
+        aggInto(cur[u].data[a], fields);
+      }
+      await writeHist(u, id, cur[u].data).catch(e => console.error("[STATS] disk yazma hatası:", e.message));
+    }
+
     const w = redis.pipeline();
     for (const [a, fields] of Object.entries(rows)) {
-      const flat = Object.entries(fields).flat();
       w.hset(K.m(a, nowMs), fields);
       w.expire(K.m(a, nowMs), MIN_TTL);
-      w.statsAgg(K.h(a, nowMs), HOUR_TTL, ...flat);
-      w.statsAgg(K.d(a, nowMs), DAY_TTL, ...flat);
+      for (const [u, ttl] of [["h", HOUR_TTL], ["d", DAY_TTL]]) {
+        const key = K[u](a, nowMs);
+        w.del(key);
+        w.hset(key, cur[u].data[a]);
+        w.expire(key, ttl);
+      }
     }
     await w.exec();
   }
 
+  // Redis'te olup diskte olmayan eski kovaları diske taşır (ilk açılış), süresi dolanları siler
+  async function backfillAndPrune() {
+    const nowMs = Date.now();
+    const appKeys = ["all", ...Object.keys(getApps())];
+    for (const [u, n, step, ttl] of [["h", 35 * 24, 3600000, HOUR_TTL], ["d", 40, 86400000, DAY_TTL]]) {
+      const dir = path.join(HIST_DIR, u);
+      await fs.promises.mkdir(dir, { recursive: true });
+      const files = await fs.promises.readdir(dir);
+      const have = new Set(files.map(f => f.replace(/\.json$/, "")));
+      for (let i = 1; i < n; i++) {
+        const ms = nowMs - i * step;
+        const id = slotId(u, ms);
+        if (have.has(id)) continue;
+        const data = await fromRedis(u, ms, appKeys);
+        if (data) await writeHist(u, id, data);
+      }
+      const cutoff = slotId(u, nowMs - ttl * 1000);
+      for (const f of files) {
+        const id = f.replace(/\.json(\.tmp)?$/, "");
+        if (id < cutoff) await fs.promises.unlink(path.join(dir, f)).catch(() => {});
+      }
+    }
+  }
+
   if (isPrimaryWorker) {
     const run = () => sample().catch(e => console.error("[STATS] örnekleme hatası:", e.message));
+    const keep = () => backfillAndPrune().catch(e => console.error("[STATS] geçmiş bakım hatası:", e.message));
     // Dakika başına hizala (+5 sn), sonra dakikada bir
     setTimeout(() => { run(); setInterval(run, 60 * 1000).unref(); }, 65 * 1000 - (Date.now() % 60000)).unref();
+    setTimeout(() => { keep(); setInterval(keep, 3600 * 1000).unref(); }, 20 * 1000).unref();
   }
 
   // Bir anahtar listesini noktalara çevirir. Dakika: ham değer; saat/gün: ortalama + tepe.
@@ -117,6 +200,16 @@ module.exports = function (app, deps) {
     const p = redis.pipeline();
     slots.forEach(ms => p.hgetall(K[unit === "minute" ? "m" : unit === "hour" ? "h" : "d"](appKey, ms)));
     const res = await p.exec();
+    // Redis'te silinmiş saat/gün kovası → diskten
+    if (unit !== "minute") {
+      const u = unit === "hour" ? "h" : "d";
+      for (let i = 0; i < res.length; i++) {
+        const [e, h] = res[i];
+        if (!e && h && Object.keys(h).length) continue;
+        const data = await histCached(u, slotId(u, slots[i]));
+        if (data && data[appKey]) res[i] = [null, data[appKey]];
+      }
+    }
     return res.map(([e, h], i) => {
       const ts = slots[i];
       if (e || !h || !Object.keys(h).length) return { ts, missing: true };
