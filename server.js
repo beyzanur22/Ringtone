@@ -5263,6 +5263,23 @@ function queueModePresence(pipe, uid, mode, appId, nowMs) {
   }
 }
 
+// Cihazın bulunduğu kaynak/mod kümesinde yalnız skoru tazeler (XX); kaynak kümesi yoksa "unknown"a girer
+function queueTouchGroups(pipe, uid, scopeApp, nowMs, extractors, modes) {
+  for (const scope of scopeApp ? [null, scopeApp] : [null]) {
+    if (extractors) {
+      EXTRACTORS.filter(ex => ex !== "unknown")
+        .forEach(ex => pipe.zadd(presenceExtractorZKeyApp(ex, scope), "XX", nowMs, uid));
+      pipe.eval(TOUCH_UNKNOWN_LUA, 3,
+        presenceExtractorZKeyApp("newpipe", scope), presenceExtractorZKeyApp("backend", scope),
+        presenceExtractorZKeyApp("unknown", scope), uid, nowMs);
+    }
+    if (modes) APP_MODES.forEach(m => pipe.zadd(presenceModeZKey(m, scope), "XX", nowMs, uid));
+  }
+}
+const TOUCH_UNKNOWN_LUA = `
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) or redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
+return redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1])`;
+
 function normalizeExtractor(req) {
   const raw = String(req.headers["x-extractor"] || "").toLowerCase().trim();
   if (raw === "newpipe" || raw === "np") return "newpipe";
@@ -5356,18 +5373,20 @@ async function recordPresence(req) {
       // "default" (Musica) da yazılır; böylece Musica kullanıcısı IP paylaşsa bile
       // yanlışlıkla başka bir uygulamaya sayılmaz.
       redis.set(appByIpKey(ip), uid + "|" + visApp, "EX", APP_BY_IP_TTL).catch(() => {});
-    } else if (!hasAppIdentity) {
-      visApp = VIS_OTHER;
-      // Kimliksiz istek (ExoPlayer /stream) → aynı IP'den son bilineni kullan
+    }
+    // Kimliksiz istek (ExoPlayer /stream, bot, tarayıcı): yeni cihaz SAYILMAZ.
+    // Aynı IP'de bilinen bir uygulama cihazı varsa yalnız onun son görülmesi tazelenir.
+    let touchOnly = false;
+    if (uid.startsWith("i:")) {
       const rec = await redis.get(appByIpKey(ip)).catch(() => null);
-      if (rec) {
-        const sep = rec.indexOf("|");
-        const mUid = sep > 0 ? rec.slice(0, sep) : "";
-        const mApp = sep > 0 ? rec.slice(sep + 1) : "";
-        if (mUid) uid = mUid;                               // mükerrer cihaz sayımını önler
-        if (mApp && getApps()[mApp]) appId = mApp;
-        visApp = mApp && (mApp === VIS_OTHER || getApps()[mApp]) ? mApp : VIS_OTHER;
-      }
+      const sep = rec ? rec.indexOf("|") : -1;
+      const mUid = sep > 0 ? rec.slice(0, sep) : "";
+      if (!mUid) return;
+      const mApp = rec.slice(sep + 1);
+      uid = mUid;
+      appId = mApp && getApps()[mApp] ? mApp : "default";
+      visApp = mApp && (mApp === VIS_OTHER || getApps()[mApp]) ? mApp : VIS_OTHER;
+      touchOnly = true;
     }
 
     const key = presenceKey(uid);
@@ -5380,6 +5399,25 @@ async function recordPresence(req) {
     const sdk = parseInt(req.headers["x-android-sdk"]);
 
     const pipe = redis.pipeline();
+    const scopeApp = appId !== "default" ? appId : (visApp === "default" ? "default" : null);
+    if (touchOnly) {
+      pipe.hset(key, "lastSeen", nowMs.toString());
+      pipe.hincrby(key, "hits", 1);
+      pipe.expire(key, 3600);
+      pipe.zadd(PRESENCE_ZKEY, nowMs, uid);
+      pipe.pfadd(minKey, uid);
+      pipe.expire(minKey, 7200);
+      if (scopeApp) {
+        pipe.zadd(presenceZKeyApp(scopeApp), nowMs, uid);
+        const minKeyApp = presenceMinKeyApp(nowMs, scopeApp);
+        pipe.pfadd(minKeyApp, uid);
+        pipe.expire(minKeyApp, 7200);
+      }
+      queueTouchGroups(pipe, uid, scopeApp, nowMs, true, true);
+      queueVisitor(pipe, uid, visApp, String(country).toUpperCase(), nowMs);
+      pipe.exec().catch(() => {});
+      return;
+    }
     pipe.hset(key, { ip, lastSeen: nowMs.toString(), endpoint: req.path, userAgent: req.headers["user-agent"] || "" });
     const rawPkg = String(req.headers["x-app-package"] || "").trim().slice(0, 120);
     if (rawPkg) pipe.hset(key, "pkg", rawPkg);
@@ -5389,31 +5427,35 @@ async function recordPresence(req) {
     if (appMode) pipe.hset(key, "mode", appMode);
     // Cihaz tek bir çıkarıcı kümesinde bulunmalı — APK güncellemesiyle
     // "unknown" → "newpipe" geçişinde çift sayılmasın diye diğerlerinden çıkar.
-    pipe.zadd(PRESENCE_EXTRACTOR_ZKEY(extractor), nowMs, uid);
-    EXTRACTORS.filter(ex => ex !== extractor)
-      .forEach(ex => pipe.zrem(PRESENCE_EXTRACTOR_ZKEY(ex), uid));
+    if (extractor !== "unknown") {
+      pipe.zadd(PRESENCE_EXTRACTOR_ZKEY(extractor), nowMs, uid);
+      EXTRACTORS.filter(ex => ex !== extractor)
+        .forEach(ex => pipe.zrem(PRESENCE_EXTRACTOR_ZKEY(ex), uid));
+    }
     pipe.hsetnx(key, "firstSeen", nowMs.toString());
     pipe.hincrby(key, "hits", 1);
     pipe.expire(key, 3600);
+    if (extractor === "unknown") queueTouchGroups(pipe, uid, scopeApp, nowMs, true, false);
     pipe.zadd(PRESENCE_ZKEY, nowMs, uid);
     pipe.pfadd(minKey, uid);      // dakikalık benzersiz sayım (grafik için)
     pipe.expire(minKey, 7200);
 
     // İZOLE PANEL: non-default uygulama trafiğini ayrıca per-app havuza yaz.
-    // appId yukarıda çözüldü: header'dan (kesin) veya IP hafızasından (stream).
     // Musica ("default") da yalnız kendi paketiyle kendi havuzuna yazılır; kayıtsızlar sadece global'de
-    const scopeApp = appId !== "default" ? appId : (visApp === "default" ? "default" : null);
     pipe.hset(key, "appId", scopeApp || VIS_OTHER);
     if (scopeApp) {
       pipe.zadd(presenceZKeyApp(scopeApp), nowMs, uid);
-      pipe.zadd(presenceExtractorZKeyApp(extractor, scopeApp), nowMs, uid);
-      EXTRACTORS.filter(ex => ex !== extractor)
-        .forEach(ex => pipe.zrem(presenceExtractorZKeyApp(ex, scopeApp), uid));
+      if (extractor !== "unknown") {
+        pipe.zadd(presenceExtractorZKeyApp(extractor, scopeApp), nowMs, uid);
+        EXTRACTORS.filter(ex => ex !== extractor)
+          .forEach(ex => pipe.zrem(presenceExtractorZKeyApp(ex, scopeApp), uid));
+      }
       const minKeyApp = presenceMinKeyApp(nowMs, scopeApp);
       pipe.pfadd(minKeyApp, uid);
       pipe.expire(minKeyApp, 7200);
     }
     if (appMode) queueModePresence(pipe, uid, appMode, scopeApp, nowMs);
+    else queueTouchGroups(pipe, uid, scopeApp, nowMs, false, true);
     queueVisitor(pipe, uid, visApp, String(country).toUpperCase(), nowMs);
     pipe.exec().catch(() => {});
   } catch (e) {
