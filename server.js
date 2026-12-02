@@ -5539,6 +5539,8 @@ app.get("/admin/active-users", basicAuth, async (req, res) => {
         appPipe.zcount(presenceModeZKey("ringtone", id), from5, "+inf");
         appPipe.zcount(presenceModeZKey("youtube", id), from5, "+inf");
         appPipe.zcount(presenceZKeyApp(id), from5, "+inf");
+        appPipe.zcount(presenceZKeyApp(id), nowMs - 15 * 60 * 1000, "+inf");
+        appPipe.zcount(presenceZKeyApp(id), nowMs - 60 * 60 * 1000, "+inf");
       });
       const appRes = await appPipe.exec();
       const n = (r) => (r && !r[0] ? Number(r[1]) || 0 : 0);
@@ -5546,9 +5548,11 @@ app.get("/admin/active-users", basicAuth, async (req, res) => {
         id,
         name: (apps[id] && apps[id].name) || id,
         packageName: (apps[id] && apps[id].packageName) || "",
-        ringtone: n(appRes[i * 3]),
-        youtube: n(appRes[i * 3 + 1]),
-        total: n(appRes[i * 3 + 2]),
+        ringtone: n(appRes[i * 5]),
+        youtube: n(appRes[i * 5 + 1]),
+        total: n(appRes[i * 5 + 2]),
+        total15m: n(appRes[i * 5 + 3]),
+        total1h: n(appRes[i * 5 + 4]),
       }));
       const sum = (f) => rows.reduce((a, r) => a + r[f], 0);
       rows.push({
@@ -5558,6 +5562,8 @@ app.get("/admin/active-users", basicAuth, async (req, res) => {
         ringtone: Math.max(0, byMode.ringtone.online1m - sum("ringtone")),
         youtube: Math.max(0, byMode.youtube.online1m - sum("youtube")),
         total: Math.max(0, c1 - sum("total")),
+        total15m: Math.max(0, c15 - sum("total15m")),
+        total1h: Math.max(0, c60 - sum("total1h")),
       });
       byApp = rows.sort((a, b) => b.ringtone - a.ringtone || b.total - a.total);
     }
