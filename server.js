@@ -5330,11 +5330,28 @@ function isPresenceCountable(req) {
   return true;
 }
 
+/* Uygulama açık kaldıkça (arka planda boşta da) bu uçları periyodik yoklar.
+   Yalnız yoklama atan cihaz aktif SAYILMAZ: son PRESENCE_ACT_WINDOW_MS içinde gerçek
+   bir işlem (çalma, arama, zil sesi, indirme...) yapmış olmalı. Arka planda çalan
+   müzik her şarkıda /play-event + /stream attığı için aktif kalır. */
+const PRESENCE_POLL_PATHS = new Set(["/device-action/active", "/popup/active", "/config"]);
+const PRESENCE_ACT_ZKEY = "presence:act";           // member=uid, score=son gerçek işlem (ms)
+const PRESENCE_ACT_WINDOW_MS = 10 * 60 * 1000;
+
 async function recordPresence(req) {
   try {
     if (!isPresenceCountable(req)) return;
     let uid = presenceUid(req);
     const nowMs = Date.now();
+    const isPoll = PRESENCE_POLL_PATHS.has(req.path);
+    if (!uid.startsWith("i:")) {
+      if (!isPoll) {
+        redis.zadd(PRESENCE_ACT_ZKEY, nowMs, uid).catch(() => {});
+      } else {
+        const lastAct = Number(await redis.zscore(PRESENCE_ACT_ZKEY, uid).catch(() => null)) || 0;
+        if (nowMs - lastAct > PRESENCE_ACT_WINDOW_MS) return;   // boşta açık duruyor
+      }
+    }
 
     // Throttle — aynı cihaz 30 sn içinde tekrar yazılmaz (yoğun trafikte Redis'i korur)
     const appMode = normalizeAppMode(req);
@@ -5384,6 +5401,8 @@ async function recordPresence(req) {
       if (!mUid) return;
       const mApp = rec.slice(sep + 1);
       uid = mUid;
+      if (isPoll) return;
+      redis.zadd(PRESENCE_ACT_ZKEY, nowMs, uid).catch(() => {});
       appId = mApp && getApps()[mApp] ? mApp : "default";
       visApp = mApp && (mApp === VIS_OTHER || getApps()[mApp]) ? mApp : VIS_OTHER;
       touchOnly = true;
@@ -5472,6 +5491,7 @@ if (isPrimaryWorker) {
       const pipe = redis.pipeline();
       stale.forEach(uid => pipe.del(presenceKey(uid)));
       pipe.zremrangebyscore(PRESENCE_ZKEY, 0, cutoff);
+      pipe.zremrangebyscore(PRESENCE_ACT_ZKEY, 0, cutoff);
       // Çıkarıcı kümeleri de aynı pencereyle budanır
       EXTRACTORS.forEach(ex => pipe.zremrangebyscore(PRESENCE_EXTRACTOR_ZKEY(ex), 0, cutoff));
       APP_MODES.forEach(m => pipe.zremrangebyscore(presenceModeZKey(m, null), 0, cutoff));
