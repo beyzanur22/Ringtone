@@ -679,10 +679,22 @@ const MAX_CACHE_SIZE = 125 * 1024 * 1024 * 1024; // 125GB — Contabo VPS (145GB
 // Türe göre boşta kalma süresi: MP4 1 gün, MP3/M4A 2 gün istek yoksa silinir.
 const VIDEO_MAX_IDLE_MS = (parseInt(process.env.VIDEO_CACHE_MAX_IDLE_HOURS) || 24) * 60 * 60 * 1000;
 const AUDIO_MAX_IDLE_MS = (parseInt(process.env.AUDIO_CACHE_MAX_IDLE_HOURS) || 48) * 60 * 60 * 1000;
+const THUMB_MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
 function maxIdleMsFor(name) {
   if (name.endsWith('.mp4')) return VIDEO_MAX_IDLE_MS;
   if (name.endsWith('.mp3') || name.endsWith('.m4a')) return AUDIO_MAX_IDLE_MS;
+  if (name.endsWith('.jpg')) return THUMB_MAX_IDLE_MS;
   return null;
+}
+
+// Gerçek disk boşluğu koruması: cache 125GB'a ulaşmasa da disk dolabiliyor
+// (dolunca Redis yazmayı keser → canlı sayım 0 olur).
+const DISK_MIN_FREE_BYTES = (parseInt(process.env.DISK_MIN_FREE_GB) || 15) * 1024 ** 3;
+const DISK_TARGET_FREE_BYTES = (parseInt(process.env.DISK_TARGET_FREE_GB) || 25) * 1024 ** 3;
+async function diskFreeBytes() {
+  if (!fs.promises.statfs) return null;
+  try { const st = await fs.promises.statfs(MEDIA_BASE); return st.bavail * st.bsize; }
+  catch (_) { return null; }
 }
 
 // Cache dosyası dinlendiğinde "son erişim" zamanını GÜNCELLE (mtime = şimdi).
@@ -705,7 +717,7 @@ async function statOrNull(filePath) {
 // Async disk temizleme — event loop'u bloke etmez
 async function checkDiskSpaceAndCleanup() {
   try {
-    const allDirs = [CACHE_DIR, VIDEO_CACHE_DIR];
+    const allDirs = [CACHE_DIR, VIDEO_CACHE_DIR, path.join(MEDIA_BASE, "mp3"), path.join(MEDIA_BASE, "thumbs")];
     let allFiles = [];
     const now = Date.now();
 
@@ -760,19 +772,50 @@ async function checkDiskSpaceAndCleanup() {
       const finishedFiles = allFiles.filter(f => f.name.endsWith('.mp4') || f.name.endsWith('.m4a') || f.name.endsWith('.mp3'));
       finishedFiles.sort((a, b) => a.stat.mtimeMs - b.stat.mtimeMs);
       let deletedSize = 0;
+      const gone = new Set();
       const targetToDelete = totalSize - (MAX_CACHE_SIZE * 0.7);
       for (const file of finishedFiles) {
         if (deletedSize >= targetToDelete) break;
-        try { await fs.promises.unlink(file.path); deletedSize += file.stat.size; } catch (e) { }
+        try { await fs.promises.unlink(file.path); deletedSize += file.stat.size; gone.add(file.path); } catch (e) { }
       }
       console.log(`[DISK_CLEANUP] ${(deletedSize / 1024 / 1024).toFixed(1)} MB yer açıldı.`);
+      allFiles = allFiles.filter(f => !gone.has(f.path));
+    }
+
+    // Disk gerçekten azaldıysa en eski cache'i hedef boşluğa kadar sil
+    const free = await diskFreeBytes();
+    if (free != null && free < DISK_MIN_FREE_BYTES) {
+      const need = DISK_TARGET_FREE_BYTES - free;
+      const victims = allFiles.filter(f => maxIdleMsFor(f.name)).sort((a, b) => a.stat.mtimeMs - b.stat.mtimeMs);
+      let freed = 0, n = 0;
+      for (const file of victims) {
+        if (freed >= need) break;
+        try { await fs.promises.unlink(file.path); freed += file.stat.size; n++; } catch (_) { }
+      }
+      console.warn(`[DISK_CLEANUP] Boş alan az (${(free / 1024 ** 3).toFixed(1)} GB): ${n} cache dosyası silindi, ${(freed / 1024 ** 3).toFixed(1)} GB açıldı.`);
+      if (freed < need) console.error(`[DISK_CLEANUP] Cache yetmedi, disk cache dışında bir şeyle dolu — elle kontrol et (du -xh / --max-depth=1).`);
     }
   } catch (err) { console.error(`[DISK_CLEANUP] Hata: ${err.message}`); }
+}
+
+// Boş alanı dakikada bir ucuzca yokla; azsa tam temizliği hemen çalıştır
+let diskCleanupRunning = false;
+async function runDiskCleanup() {
+  if (diskCleanupRunning) return;
+  diskCleanupRunning = true;
+  try { await checkDiskSpaceAndCleanup(); } finally { diskCleanupRunning = false; }
 }
 // Temizlik 60 SANİYEDE BİR değil, 10 DAKİKADA BİR. Binlerce dosyanın stat'ını
 // her dakika almak, dosya sunan isteklerle aynı I/O havuzunu tüketip kasmaya yol
 // açıyordu. Disk 125GB limitli ve dolma hızı düşük — 10 dakika fazlasıyla yeterli.
-if (isPrimaryWorker) setInterval(checkDiskSpaceAndCleanup, 10 * 60 * 1000);
+if (isPrimaryWorker) {
+  setInterval(runDiskCleanup, 10 * 60 * 1000);
+  setTimeout(runDiskCleanup, 60 * 1000);
+  setInterval(async () => {
+    const free = await diskFreeBytes();
+    if (free != null && free < DISK_MIN_FREE_BYTES) runDiskCleanup();
+  }, 60 * 1000);
+}
 const downloadingFiles = new Set();
 
 // 403 durumunda yeni stream URL almak için helper
