@@ -73,6 +73,11 @@ function maskProxyUrl(url) {
 
 // Güvenli pipe: stream hata handler'ı ekler (FD leak önler)
 function safePipe(source, dest) {
+  // İstemci, kaynak (ör. R2 yanıtı) gelmeden koptuysa 'close' bir daha gelmez → kaynağı hemen kapat
+  if (dest.destroyed) {
+    if (source && typeof source.destroy === 'function') source.destroy();
+    return dest;
+  }
   source.on('error', (err) => {
     console.error('[SAFE_PIPE] Source error:', err.message);
     if (!dest.destroyed) dest.end();
@@ -476,6 +481,15 @@ if (process.env.R2_ACCOUNT_ID && process.env.R2_ACCESS_KEY_ID && process.env.R2_
     credentials: {
       accessKeyId: process.env.R2_ACCESS_KEY_ID,
       secretAccessKey: process.env.R2_SECRET_ACCESS_KEY
+    },
+    // Varsayılan 50 soket + zaman aşımı yok → takılan istekler havuzu kilitliyordu.
+    // requestTimeout yanıt başlığına kadar (kuyruk dahil) geçerli; gövde akışını kesmez.
+    maxAttempts: 2,
+    requestHandler: {
+      connectionTimeout: 5000,
+      requestTimeout: 15000,
+      throwOnRequestTimeout: true,
+      httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 200 })
     }
   });
   console.log("[R2] Cloudflare R2 bağlantısı hazır!");
@@ -496,7 +510,7 @@ async function uploadToR2(key, filePath) {
       Key: key,
       Body: fileStream,
       ContentType: contentType
-    }));
+    }), { requestTimeout: 180000 }); // büyük video yüklemesi için uzun süre
     console.log(`[R2_UPLOAD] Başarılı: ${key}`);
     // Erişim zamanını kaydet
     await trackR2Access(key);
