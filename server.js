@@ -3577,11 +3577,12 @@ app.get("/admin/app-credentials", basicAuth, (req, res) => {
 });
 
 // GİZLİLİK POLİTİKALARI — panelden paket adı + e-posta girilir, sayfa şablondan üretilir.
-// Kayıtlar data/ altında (gitignore) → deploy ezmez. Herkese açık adres: /privacy/<paket>
+// Kayıtlar data/ altında (gitignore) → deploy ezmez. Herkese açık adres: /privacy/<link adı veya paket>
 const PRIVACY_FILE = path.join(__dirname, "data", "privacy_policies.json");
 const PRIVACY_TEMPLATE = path.join(__dirname, "privacy-policy-template.html");
 const PACKAGE_RE = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 const EMAIL_RE = /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/;
+const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 function getPrivacyPolicies() {
   try { return JSON.parse(fs.readFileSync(PRIVACY_FILE, "utf-8")); } catch (e) { return {}; }
@@ -3593,14 +3594,14 @@ function savePrivacyPolicies(data) {
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
-function privacyUrl(req, pkg) {
-  return `https://${req.get("host")}/privacy/${pkg}`;
+function privacyUrl(req, p) {
+  return `https://${req.get("host")}/privacy/${p.slug || p.packageName}`;
 }
 
 app.get("/admin/privacy-policies", basicAuth, (req, res) => {
   if (!isMasterRequest(req)) return res.status(403).json({ error: "Sadece süper admin" });
   const all = getPrivacyPolicies();
-  res.json({ policies: Object.values(all).map(p => ({ ...p, url: privacyUrl(req, p.packageName) })) });
+  res.json({ policies: Object.values(all).map(p => ({ ...p, url: privacyUrl(req, p) })) });
 });
 
 app.post("/admin/privacy-policies", basicAuth, express.json(), (req, res) => {
@@ -3616,10 +3617,18 @@ app.post("/admin/privacy-policies", basicAuth, express.json(), (req, res) => {
     if (!PACKAGE_RE.test(packageName)) return res.status(422).json({ error: "Geçersiz paket adı (ör. app.vupvup.descargamusica)" });
     if (!EMAIL_RE.test(email)) return res.status(422).json({ error: "Geçersiz e-posta" });
     const all = getPrivacyPolicies();
+    const old = all[packageName] || {};
+    // Alan hiç gelmezse (eski panel) mevcut link adı korunur
+    const slug = (req.body || {}).slug === undefined ? (old.slug || "") : String(req.body.slug || "").trim().toLowerCase();
+    if (slug && (slug.length > 60 || !SLUG_RE.test(slug))) return res.status(422).json({ error: "Geçersiz link adı (küçük harf, rakam ve tire)" });
+    if (slug && Object.values(all).some(p => p.packageName !== packageName && p.slug === slug)) return res.status(422).json({ error: "Bu link adı başka uygulamada kullanılıyor" });
     const now = new Date().toISOString();
-    all[packageName] = { appName, packageName, email, developerName, developerAddress, createdAt: (all[packageName] || {}).createdAt || now, updatedAt: now };
+    // Yalnız link adı değiştiyse sayfadaki tarih aynı kalır
+    const fields = { appName, packageName, email, developerName, developerAddress };
+    const same = Object.keys(fields).every(k => (old[k] || "") === fields[k]);
+    all[packageName] = { ...fields, slug, createdAt: old.createdAt || now, updatedAt: (same && old.updatedAt) || now };
     savePrivacyPolicies(all);
-    res.json({ ok: true, policy: { ...all[packageName], url: privacyUrl(req, packageName) } });
+    res.json({ ok: true, policy: { ...all[packageName], url: privacyUrl(req, all[packageName]) } });
   } catch (e) {
     res.status(422).json({ error: "Kaydedilemedi: " + e.message });
   }
@@ -3635,7 +3644,8 @@ app.delete("/admin/privacy-policies/:pkg", basicAuth, (req, res) => {
 });
 
 app.get("/privacy/:pkg", (req, res) => {
-  const p = getPrivacyPolicies()[req.params.pkg];
+  const all = getPrivacyPolicies();
+  const p = all[req.params.pkg] || Object.values(all).find(x => x.slug && x.slug === req.params.pkg.toLowerCase());
   if (!p) return res.status(404).send("Privacy policy not found");
   let tpl;
   try { tpl = fs.readFileSync(PRIVACY_TEMPLATE, "utf-8"); } catch (e) { return res.status(500).send("Template missing"); }
